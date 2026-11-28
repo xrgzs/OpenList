@@ -133,3 +133,15 @@ func TestMigrateWebDAVPropertiesBackfillsKeyHash(t *testing.T) {
 		t.Fatal("idx_webdav_property not recreated")
 	}
 }
+
+// openTestDB 打开一个带表前缀的内存 SQLite，供本包测试共用。
+func openTestDB(t *testing.T, prefix string) *gorm.DB {
+	t.Helper()
+	d, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+		NamingStrategy: schema.NamingStrategy{TablePrefix: prefix},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
