@@ -5,7 +5,7 @@ gitAuthor="Xiaoran Studio <noreply@xrgzs.top>"
 gitCommit=$(git log --pretty=format:"%h" -1)
 
 # Set frontend repository, default to xrgzs/OpenList-Frontend
-frontendRepo="${FRONTEND_REPO:-xrgzs/OpenList-Frontend}"
+frontendRepo="${FRONTEND_REPO:-xrgzs/openlist-web}"
 
 # Build the embedded frontend from a local openlist-web checkout instead of
 # downloading a release tarball. Its dist/ is copied into public/dist (which is
@@ -98,18 +98,17 @@ AssertStaticBinary() {
   return 0
 }
 
-# Select the standard (non-lite) frontend dist tarball from a release asset list.
-# Released frontend versions still publish both `openlist-frontend-dist-<ver>.tar.gz`
-# and `openlist-frontend-dist-lite-<ver>.tar.gz`, so match the standard name exactly
-# instead of relying on the lite artifact being absent. Exactly one match is required:
-# a silent mismatch would hand a multi-line or empty string to curl.
+# Select the frontend dist tarball from a release asset list.
+# openlist-web publishes `openlist-web-dist.tar.gz` (plus a .zip and SHA256SUMS); match
+# that name exactly. Exactly one match is required: a silent mismatch would hand a
+# multi-line or empty string to curl.
 ResolveFrontendDistURL() {
   local assets="$1"
   local releaseName="$2"
   local url
   local count
 
-  url=$(printf '%s\n' "$assets" | grep -E "openlist-frontend-dist-v[0-9][^/]*\.tar\.gz$" || true)
+  url=$(printf '%s\n' "$assets" | grep -E "openlist-web-dist\.tar\.gz$" || true)
   count=$(printf '%s\n' "$url" | grep -c . || true)
   if [ "$count" -ne 1 ]; then
     echo "Error: expected exactly 1 standard frontend dist tarball in $releaseName, got $count" >&2
@@ -129,7 +128,9 @@ FetchWebRolling() {
   pre_release_tar_url=$(ResolveFrontendDistURL "$pre_release_assets" "edge")
 
   curl -fsSL "$pre_release_tar_url" -o dist.tar.gz
-  rm -rf public/dist && mkdir -p public/dist
+  # public/dist/README.md is tracked; keep it so the tree stays clean.
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
   tar -zxvf dist.tar.gz -C public/dist
   rm -rf dist.tar.gz
 }
@@ -176,7 +177,8 @@ FetchWebRelease() {
   release_tar_url=$(ResolveFrontendDistURL "$release_assets" "${webVersion:-latest}")
   
   curl -fsSL "$release_tar_url" -o dist.tar.gz
-  rm -rf public/dist && mkdir -p public/dist
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
   tar -zxvf dist.tar.gz -C public/dist
   rm -rf dist.tar.gz
 }
