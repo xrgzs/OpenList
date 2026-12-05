@@ -122,17 +122,25 @@ ResolveFrontendDistURL() {
 }
 
 FetchWebRolling() {
-  pre_release_json=$(eval "curl -fsSL --max-time 2 $githubAuthArgs -H \"Accept: application/vnd.github.v3+json\" \"https://api.github.com/repos/$frontendRepo/releases/tags/edge\"")
-  pre_release_assets=$(echo "$pre_release_json" | jq -r '.assets[].browser_download_url')
+  # Repos that publish an edge release (upstream OpenList-Frontend) use it; forks
+  # such as openlist-web only publish tagged releases, so fall back to the latest
+  # release instead of failing the whole build.
+  if pre_release_json=$(curl -fsSL --max-time 5 $githubAuthArgs -H "Accept: application/vnd.github.v3+json" "https://api.github.com/repos/$frontendRepo/releases/tags/edge" 2>/dev/null) &&
+    pre_release_assets=$(printf '%s\n' "$pre_release_json" | jq -r '.assets[].browser_download_url // empty') &&
+    [ -n "$pre_release_assets" ]; then
+    pre_release_tar_url=$(ResolveFrontendDistURL "$pre_release_assets" "edge")
 
-  pre_release_tar_url=$(ResolveFrontendDistURL "$pre_release_assets" "edge")
+    curl -fsSL "$pre_release_tar_url" -o dist.tar.gz
+    # public/dist/README.md is tracked; keep it so the tree stays clean.
+    mkdir -p public/dist
+    find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
+    tar -zxvf dist.tar.gz -C public/dist
+    rm -rf dist.tar.gz
+    return 0
+  fi
 
-  curl -fsSL "$pre_release_tar_url" -o dist.tar.gz
-  # public/dist/README.md is tracked; keep it so the tree stays clean.
-  mkdir -p public/dist
-  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
-  tar -zxvf dist.tar.gz -C public/dist
-  rm -rf dist.tar.gz
+  echo "No edge release found in $frontendRepo, falling back to the latest release" >&2
+  FetchWebRelease
 }
 
 FetchWebLocal() {
