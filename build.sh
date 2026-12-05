@@ -147,8 +147,23 @@ FetchWebRolling() {
     return 0
   fi
 
-  echo "No edge release found in $frontendRepo, falling back to the latest release" >&2
-  FetchWebRelease
+  # Prefer the newest release rather than "latest": that endpoint lags behind a
+  # fresh upload, which would silently embed the previous frontend in a beta build.
+  echo "No edge release found in $frontendRepo, falling back to the newest release" >&2
+  FetchWebNewest
+}
+
+# Newest release (by creation time), regardless of whether it is marked latest.
+FetchWebNewest() {
+  release_json=$(eval "curl -fsSL --max-time 10 $githubAuthArgs -H \"Accept: application/vnd.github.v3+json\" \"https://api.github.com/repos/$frontendRepo/releases?per_page=1\"")
+  release_assets=$(printf '%s\n' "$release_json" | jq -r '.[0].assets[]?.browser_download_url // empty')
+  release_tar_url=$(ResolveFrontendDistURL "$release_assets" "newest")
+
+  curl -fsSL "$release_tar_url" -o dist.tar.gz
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
+  tar -zxvf dist.tar.gz -C public/dist
+  rm -rf dist.tar.gz
 }
 
 FetchWebLocal() {
