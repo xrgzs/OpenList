@@ -5,14 +5,27 @@ gitAuthor="Xiaoran Studio <noreply@xrgzs.top>"
 gitCommit=$(git log --pretty=format:"%h" -1)
 
 # Set frontend repository, default to xrgzs/OpenList-Frontend
-frontendRepo="${FRONTEND_REPO:-xrgzs/OpenList-Frontend}"
+frontendRepo="${FRONTEND_REPO:-xrgzs/openlist-web}"
+
+# Build the embedded frontend from a local openlist-web checkout instead of
+# downloading a release tarball. Its dist/ is copied into public/dist (which is
+# gitignored, so nothing is committed).
+# Example: OPENLIST_WEB_SRC=../openlist-web ./build.sh dev web
+webSrc="${OPENLIST_WEB_SRC:-}"
+
+# Read the version of a local frontend checkout from its package.json.
+LocalWebVersion() {
+  node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).version" "$1/package.json" 2>/dev/null || echo local
+}
 
 githubAuthArgs=""
 if [ -n "$GITHUB_TOKEN" ]; then
   githubAuthArgs="--header \"Authorization: Bearer $GITHUB_TOKEN\""
 fi
 
-if [ "$1" = "dev" ]; then
+if [ -n "$webSrc" ]; then
+  webVersion=$(LocalWebVersion "$webSrc")
+elif [ "$1" = "dev" ]; then
   version="dev"
   webVersion="rolling"
 elif [ "$1" = "beta" ]; then
@@ -85,18 +98,17 @@ AssertStaticBinary() {
   return 0
 }
 
-# Select the standard (non-lite) frontend dist tarball from a release asset list.
-# Released frontend versions still publish both `openlist-frontend-dist-<ver>.tar.gz`
-# and `openlist-frontend-dist-lite-<ver>.tar.gz`, so match the standard name exactly
-# instead of relying on the lite artifact being absent. Exactly one match is required:
-# a silent mismatch would hand a multi-line or empty string to curl.
+# Select the frontend dist tarball from a release asset list.
+# openlist-web publishes `openlist-web-dist.tar.gz` (plus a .zip and SHA256SUMS); match
+# that name exactly. Exactly one match is required: a silent mismatch would hand a
+# multi-line or empty string to curl.
 ResolveFrontendDistURL() {
   local assets="$1"
   local releaseName="$2"
   local url
   local count
 
-  url=$(printf '%s\n' "$assets" | grep -E "openlist-frontend-dist-v[0-9][^/]*\.tar\.gz$" || true)
+  url=$(printf '%s\n' "$assets" | grep -E "openlist-web-dist\.tar\.gz$" || true)
   count=$(printf '%s\n' "$url" | grep -c . || true)
   if [ "$count" -ne 1 ]; then
     echo "Error: expected exactly 1 standard frontend dist tarball in $releaseName, got $count" >&2
@@ -116,9 +128,47 @@ FetchWebRolling() {
   pre_release_tar_url=$(ResolveFrontendDistURL "$pre_release_assets" "edge")
 
   curl -fsSL "$pre_release_tar_url" -o dist.tar.gz
-  rm -rf public/dist && mkdir -p public/dist
+  # public/dist/README.md is tracked; keep it so the tree stays clean.
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
   tar -zxvf dist.tar.gz -C public/dist
   rm -rf dist.tar.gz
+}
+
+FetchWebLocal() {
+  local src="$1"
+
+  if [ ! -f "$src/package.json" ]; then
+    echo "Error: OPENLIST_WEB_SRC=$src has no package.json" >&2
+    return 1
+  fi
+  if ! command -v pnpm >/dev/null 2>&1; then
+    echo "Error: pnpm is required to build the local frontend" >&2
+    return 1
+  fi
+
+  echo "building frontend from $src"
+  ( cd "$src" && pnpm install --frozen-lockfile && pnpm run build )
+
+  # public/dist/README.md is tracked; keep it so the tree stays clean.
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
+  cp -R "$src/dist/." public/dist/
+  rm -rf public/dist/.vite
+}
+
+# Fetch the embedded frontend: local checkout when OPENLIST_WEB_SRC is set,
+# otherwise the rolling (edge) or latest release tarballs.
+FetchWeb() {
+  if [ -n "$webSrc" ]; then
+    FetchWebLocal "$webSrc"
+    return
+  fi
+  if [ "$1" = "release" ]; then
+    FetchWebRelease
+  else
+    FetchWebRolling
+  fi
 }
 
 FetchWebRelease() {
@@ -127,7 +177,8 @@ FetchWebRelease() {
   release_tar_url=$(ResolveFrontendDistURL "$release_assets" "${webVersion:-latest}")
   
   curl -fsSL "$release_tar_url" -o dist.tar.gz
-  rm -rf public/dist && mkdir -p public/dist
+  mkdir -p public/dist
+  find public/dist -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
   tar -zxvf dist.tar.gz -C public/dist
   rm -rf dist.tar.gz
 }
@@ -602,7 +653,7 @@ for arg in "$@"; do
 done
 
 if [ "$buildType" = "dev" ]; then
-  FetchWebRolling
+  FetchWeb rolling
   if [ "$dockerType" = "docker" ]; then
     BuildDocker
   elif [ "$dockerType" = "docker-multiplatform" ]; then
@@ -614,9 +665,9 @@ if [ "$buildType" = "dev" ]; then
   fi
 elif [ "$buildType" = "release" -o "$buildType" = "beta" ]; then
   if [ "$buildType" = "beta" ]; then
-    FetchWebRolling
+    FetchWeb rolling
   else
-    FetchWebRelease
+    FetchWeb release
   fi
   if [ "$dockerType" = "docker" ]; then
     BuildDocker
