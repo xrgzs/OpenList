@@ -7,6 +7,14 @@ gitCommit=$(git log --pretty=format:"%h" -1)
 # Set frontend repository, default to xrgzs/OpenList-Frontend
 frontendRepo="${FRONTEND_REPO:-xrgzs/openlist-web}"
 
+# This fork embeds the new openlist-web frontend. A repository-level
+# FRONTEND_REPO variable can still point at the legacy OpenList-Frontend repo,
+# whose release assets do not match the expected dist tarball, so redirect it.
+case "$frontendRepo" in
+  */OpenList-Frontend) frontendRepo="${frontendRepo%/OpenList-Frontend}/openlist-web" ;;
+  OpenList-Frontend) frontendRepo="xrgzs/openlist-web" ;;
+esac
+
 # Build the embedded frontend from a local openlist-web checkout instead of
 # downloading a release tarball. Its dist/ is copied into public/dist (which is
 # gitignored, so nothing is committed).
