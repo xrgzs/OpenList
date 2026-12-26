@@ -554,6 +554,9 @@ func (t *SyncTask) waitChildTasks(ctx context.Context) error {
 	}
 
 	t.Status = fmt.Sprintf("waiting for copy tasks (0/%d)", t.TotalTasks)
+	t.CompletedTasks = 0
+	completedTotal := 0
+	failedTotal := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			// 编排任务被取消时，也要取消还未完成的复制任务，避免后台继续传输。
@@ -562,13 +565,17 @@ func (t *SyncTask) waitChildTasks(ctx context.Context) error {
 			return err
 		}
 
+		// sweepChildTasks 只返回本轮新进入终态的子任务数量，必须累加后展示和判断，
+		// 否则已经完成的子任务会在下一轮被覆盖回 0。
 		completed, failed, unresolved := t.sweepChildTasks()
-		t.CompletedTasks = completed
-		t.Status = fmt.Sprintf("waiting for copy tasks (%d/%d)", completed, t.TotalTasks)
-		t.SetProgress(float64(completed) / float64(t.TotalTasks) * 100)
+		completedTotal += completed
+		failedTotal += failed
+		t.CompletedTasks = completedTotal
+		t.Status = fmt.Sprintf("waiting for copy tasks (%d/%d)", completedTotal, t.TotalTasks)
+		t.SetProgress(float64(completedTotal) / float64(t.TotalTasks) * 100)
 
 		if unresolved == 0 {
-			if failed > 0 {
+			if failedTotal > 0 {
 				return fmt.Errorf("some copy tasks failed or were canceled")
 			}
 			t.Status = "copy tasks completed"

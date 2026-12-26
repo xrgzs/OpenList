@@ -456,6 +456,86 @@ func TestSweepChildTasksCountsMissingRecordAsFailed(t *testing.T) {
 	}
 }
 
+// TestWaitChildTasksAccumulatesCompletedTasks 覆盖跨轮询累计完成数。
+// sweepChildTasks 只返回本轮新完成的子任务数，waitChildTasks 不能直接覆盖已完成数。
+func TestWaitChildTasksAccumulatesCompletedTasks(t *testing.T) {
+	first := &fs.FileTransferTask{}
+	first.SetID("accumulate-first")
+	first.SetState(tache.StateErrored)
+	second := &fs.FileTransferTask{}
+	second.SetID("accumulate-second")
+	second.SetState(tache.StateErrored)
+	fs.CopyTaskManager.Add(first)
+	fs.CopyTaskManager.Add(second)
+	t.Cleanup(func() {
+		fs.CopyTaskManager.Remove(first.GetID())
+		fs.CopyTaskManager.Remove(second.GetID())
+	})
+
+	task := &SyncTask{ChildTaskIDs: []string{first.GetID(), second.GetID()}}
+	task.startChildTracking()
+	done := make(chan error, 1)
+	go func() {
+		done <- task.waitChildTasks(context.Background())
+	}()
+
+	// 等第一轮扫描结束后只完成第一个子任务，确保两个子任务分属不同轮询。
+	time.Sleep(1200 * time.Millisecond)
+	first.SetState(tache.StateSucceeded)
+	time.Sleep(1300 * time.Millisecond)
+	second.SetState(tache.StateSucceeded)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waitChildTasks failed: %+v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waitChildTasks did not finish after all children succeeded")
+	}
+	if task.CompletedTasks != 2 {
+		t.Fatalf("completed tasks should accumulate across polls, got %d", task.CompletedTasks)
+	}
+}
+
+// TestWaitChildTasksKeepsFailureAcrossPolls 覆盖失败状态跨轮询保留。
+// 如果失败子任务在后续轮询前已被移出待等待集合，最终仍必须返回失败。
+func TestWaitChildTasksKeepsFailureAcrossPolls(t *testing.T) {
+	first := &fs.FileTransferTask{}
+	first.SetID("failure-first")
+	first.SetState(tache.StateErrored)
+	second := &fs.FileTransferTask{}
+	second.SetID("failure-second")
+	second.SetState(tache.StateErrored)
+	fs.CopyTaskManager.Add(first)
+	fs.CopyTaskManager.Add(second)
+	t.Cleanup(func() {
+		fs.CopyTaskManager.Remove(first.GetID())
+		fs.CopyTaskManager.Remove(second.GetID())
+	})
+
+	task := &SyncTask{ChildTaskIDs: []string{first.GetID(), second.GetID()}}
+	task.startChildTracking()
+	done := make(chan error, 1)
+	go func() {
+		done <- task.waitChildTasks(context.Background())
+	}()
+
+	time.Sleep(1200 * time.Millisecond)
+	first.SetState(tache.StateFailed)
+	time.Sleep(1300 * time.Millisecond)
+	second.SetState(tache.StateSucceeded)
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("waitChildTasks should fail when an earlier child failed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waitChildTasks did not finish after all children reached final state")
+	}
+}
+
 // TestSchedulerRestoreGuardBlocksDuplicateRun 覆盖重启后调度器运行互斥的恢复。
 // 恢复的 SyncTask 携带 CronJobID 且尚未终态时，同一计划任务不能被再次启动。
 func TestSchedulerRestoreGuardBlocksDuplicateRun(t *testing.T) {
