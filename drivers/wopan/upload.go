@@ -9,10 +9,16 @@ package template
 //   - there was no timeout or retry per part, so one stalled or failed request
 //     aborted the whole upload;
 //   - upload2C is not a dispatcher request, so an expired access token was
-//     never refreshed and the encrypted fileInfo stayed bound to the old key.
+//     never refreshed and the encrypted fileInfo stayed bound to the old key;
+//   - parts were sent strictly one after another, so the transfer waited for
+//     each part to finish before reading the next one.
 //
-// This file implements the same upload2C protocol with per-part retries,
-// timeouts, token refresh and response validation.
+// This file implements the same upload2C protocol with concurrent parts,
+// per-part retries, timeouts, token refresh and response validation. Parts of
+// one session are posted by upload_concurrency workers sharing one uniqueId;
+// the source is still read sequentially. The server assembles out-of-order
+// parts by partIndex and returns the fid with whichever part completes the
+// set.
 
 import (
 	"bytes"
@@ -30,12 +36,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/wopan-sdk-go"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -43,9 +51,10 @@ const (
 	uploadCodeAuthInvalid = "1001"
 	uploadCodeSystemBusy  = "9999"
 
-	uploadMaxAttempts      = 5
-	uploadTimeoutPerChunk  = 5 * time.Minute
-	uploadMaxResponseBytes = 1 << 20
+	uploadMaxAttempts        = 5
+	uploadTimeoutPerChunk    = 5 * time.Minute
+	uploadMaxResponseBytes   = 1 << 20
+	defaultUploadConcurrency = 4
 
 	woHomeCryptoIV   = "wNSOYIB1k1DjY5lA"
 	woHomeTimeLayout = "20060102150405"
@@ -162,8 +171,164 @@ func (d *Wopan) uploadFile(ctx context.Context, req uploadRequest, openSrc func(
 	}
 }
 
+// uploadPartPlan describes one part of an upload session.
+type uploadPartPlan struct {
+	index int64
+	size  int64
+}
+
+// buildUploadPartPlans splits size into parts the same way the official client
+// does: floor division by the chunk size with a minimum of one part, so the
+// final part absorbs the remainder and may reach roughly twice the chunk size.
+func buildUploadPartPlans(size int64) []uploadPartPlan {
+	total := uploadTotalParts(size)
+	plans := make([]uploadPartPlan, 0, total)
+	var sent int64
+	for i := int64(1); i <= total; i++ {
+		partSize := uploadChunkSize
+		if i == total {
+			partSize = size - sent
+		}
+		plans = append(plans, uploadPartPlan{index: i, size: partSize})
+		sent += partSize
+	}
+	return plans
+}
+
+// uploadPartReader hands out the parts of one session in index order while
+// uploading them concurrently. Reads stay serialized because the source is a
+// single sequential stream; only the POSTs overlap.
+type uploadPartReader struct {
+	mu     sync.Mutex
+	reader io.Reader
+	name   string
+	plans  []uploadPartPlan
+	next   int
+}
+
+func (r *uploadPartReader) nextPart() (uploadPartPlan, []byte, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.next >= len(r.plans) {
+		return uploadPartPlan{}, nil, false, nil
+	}
+	plan := r.plans[r.next]
+	r.next++
+	buf := make([]byte, plan.size)
+	if plan.size > 0 {
+		if _, err := io.ReadFull(r.reader, buf); err != nil {
+			return uploadPartPlan{}, nil, false, fmt.Errorf("wopan: read %q for part %d/%d: %w", r.name, plan.index, len(r.plans), err)
+		}
+	}
+	return plan, buf, true, nil
+}
+
+// uploadSessionState collects the outcome of the concurrent workers: the fid
+// returned by whichever part completed the set, progress, and the error to
+// report when several workers fail at once.
+type uploadSessionState struct {
+	mu               sync.Mutex
+	up               driver.UpdateProgress
+	size             int64
+	sent             int64
+	fid              string
+	authErr          *uploadPartError
+	deterministicErr *uploadPartError
+	otherErr         error
+}
+
+func (s *uploadSessionState) setFid(fid string) {
+	if fid == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.fid == "" {
+		s.fid = fid
+	}
+	s.mu.Unlock()
+}
+
+func (s *uploadSessionState) getFid() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fid
+}
+
+func (s *uploadSessionState) addProgress(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sent += n
+	if s.up == nil {
+		return
+	}
+	if s.size > 0 {
+		s.up(100 * float64(s.sent) / float64(s.size))
+	} else {
+		s.up(100)
+	}
+}
+
+// noteError remembers the most useful failure when workers are canceled by
+// another worker's error: an expired token wins (the session must be retried
+// with a refreshed token), then a deterministic rejection, then anything else.
+func (s *uploadSessionState) noteError(err error) {
+	if err == nil {
+		return
+	}
+	var pe *uploadPartError
+	isPart := errors.As(err, &pe)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isPart && pe.authInvalid {
+		if s.authErr == nil {
+			s.authErr = pe
+		}
+		return
+	}
+	if isPart && !pe.retryable {
+		if s.deterministicErr == nil {
+			s.deterministicErr = pe
+		}
+		return
+	}
+	if !isPart && errors.Is(err, context.Canceled) {
+		return
+	}
+	if s.otherErr == nil {
+		s.otherErr = err
+	}
+}
+
+func (s *uploadSessionState) result(waitErr error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.authErr != nil:
+		return s.authErr
+	case s.deterministicErr != nil:
+		return s.deterministicErr
+	case s.otherErr != nil:
+		return s.otherErr
+	default:
+		return waitErr
+	}
+}
+
+// uploadConcurrency returns the configured number of in-flight parts, falling
+// back to the default when the option is unset (for example on storages saved
+// before the option existed).
+func (d *Wopan) uploadConcurrency() int {
+	if d.UploadConcurrency < 1 {
+		return defaultUploadConcurrency
+	}
+	return d.UploadConcurrency
+}
+
 // uploadSession runs one upload2C session: one uniqueId, one encrypted
-// fileInfo, and all parts of the file sent in order.
+// fileInfo, and all parts of the file posted by upload_concurrency workers.
+// The source is still read sequentially; the server assembles out-of-order
+// parts by partIndex, and the response of whichever part completes the set
+// carries the fid - not necessarily the highest partIndex.
 func (d *Wopan) uploadSession(ctx context.Context, req uploadRequest, openSrc func() (io.Reader, error), up driver.UpdateProgress) error {
 	token := d.currentAccessToken()
 	if len(token) < minAccessTokenLen {
@@ -197,7 +362,8 @@ func (d *Wopan) uploadSession(ctx context.Context, req uploadRequest, openSrc fu
 		return fmt.Errorf("wopan: generate upload session id: %w", err)
 	}
 
-	totalPart := uploadTotalParts(req.size)
+	plans := buildUploadPartPlans(req.size)
+	totalPart := int64(len(plans))
 	fields := map[string]string{
 		"uniqueId":    uniqueID,
 		"accessToken": token,
@@ -216,44 +382,48 @@ func (d *Wopan) uploadSession(ctx context.Context, req uploadRequest, openSrc fu
 	}
 	reader := driver.NewLimitedUploadStream(ctx, src)
 
-	var fid string
-	var sent int64
-	for partIndex := int64(1); partIndex <= totalPart; partIndex++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		partSize := uploadChunkSize
-		if partIndex == totalPart {
-			partSize = req.size - sent
-		}
-		// Buffer one part so a failed POST can be re-sent byte for byte
-		// without rewinding the source stream.
-		buf := make([]byte, partSize)
-		if partSize > 0 {
-			if _, err := io.ReadFull(reader, buf); err != nil {
-				return fmt.Errorf("wopan: read %q for part %d/%d: %w", req.name, partIndex, totalPart, err)
-			}
-		}
-		fields["partSize"] = strconv.FormatInt(partSize, 10)
-		fields["partIndex"] = strconv.FormatInt(partIndex, 10)
-
-		data, err := d.uploadPartWithRetry(ctx, uploadURL, fields, buf, req.name, token, partIndex, totalPart)
-		if err != nil {
-			return err
-		}
-		if data.Fid != "" {
-			fid = data.Fid
-		}
-		sent += partSize
-		if up != nil {
-			if req.size > 0 {
-				up(100 * float64(sent) / float64(req.size))
-			} else {
-				up(100)
-			}
-		}
+	concurrency := d.uploadConcurrency()
+	if int64(concurrency) > totalPart {
+		concurrency = int(totalPart)
 	}
-	if fid == "" {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	state := &uploadSessionState{up: up, size: req.size}
+	parts := &uploadPartReader{reader: reader, name: req.name, plans: plans}
+
+	g, gctx := errgroup.WithContext(ctx)
+	for worker := 0; worker < concurrency; worker++ {
+		g.Go(func() error {
+			for {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				plan, buf, ok, err := parts.nextPart()
+				if err != nil {
+					state.noteError(err)
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				// Buffer one part so a failed POST can be re-sent byte for byte
+				// without rewinding the source stream.
+				data, err := d.uploadPartWithRetry(gctx, uploadURL, fields, buf, req.name, token, plan.index, plan.size, totalPart)
+				if err != nil {
+					state.noteError(err)
+					return err
+				}
+				state.setFid(data.Fid)
+				state.addProgress(plan.size)
+			}
+		})
+	}
+	waitErr := g.Wait()
+	if waitErr != nil {
+		return state.result(waitErr)
+	}
+	if state.getFid() == "" {
 		return fmt.Errorf("wopan: upload %q completed without a fid", req.name)
 	}
 	return nil
@@ -261,7 +431,15 @@ func (d *Wopan) uploadSession(ctx context.Context, req uploadRequest, openSrc fu
 
 // uploadPartWithRetry sends one part, retrying transient failures on the same
 // buffered bytes and with the same session/fields.
-func (d *Wopan) uploadPartWithRetry(ctx context.Context, uploadURL string, fields map[string]string, data []byte, fileName, token string, partIndex, total int64) (*uploadData, error) {
+func (d *Wopan) uploadPartWithRetry(ctx context.Context, uploadURL string, baseFields map[string]string, data []byte, fileName, token string, partIndex, partSize, total int64) (*uploadData, error) {
+	// Each part gets its own copy of the session fields: workers post
+	// concurrently and must not mutate a shared map.
+	fields := make(map[string]string, len(baseFields)+2)
+	for k, v := range baseFields {
+		fields[k] = v
+	}
+	fields["partSize"] = strconv.FormatInt(partSize, 10)
+	fields["partIndex"] = strconv.FormatInt(partIndex, 10)
 	var lastErr *uploadPartError
 	for attempt := 1; attempt <= uploadMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
