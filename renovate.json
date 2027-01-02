@@ -6,7 +6,7 @@
   "packageRules": [
     {
       "matchManagers": ["dockerfile", "docker-compose"],
-      "matchPackageNames": ["alpine", "ghcr.io/openlistteam/openlist-base-image", "openlistteam/openlist:latest"],
+      "matchPackageNames": ["alpine", "gcr.io/distroless/static-debian13", "openlistteam/openlist:latest"],
       "enabled": false
     }
   ]

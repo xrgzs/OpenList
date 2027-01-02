@@ -1,26 +1,19 @@
-ARG BASE_IMAGE_TAG=base
-FROM ghcr.io/openlistteam/openlist-base-image:${BASE_IMAGE_TAG}
+FROM gcr.io/distroless/static-debian13:nonroot
 LABEL MAINTAINER="OpenList"
 ARG TARGETPLATFORM
-ARG INSTALL_FFMPEG=false
-ARG INSTALL_ARIA2=false
 ARG USER=openlist
 ARG UID=1001
 ARG GID=1001
 
 WORKDIR /opt/openlist/
 
-RUN addgroup -g ${GID} ${USER} && \
-    adduser -D -u ${UID} -G ${USER} ${USER} && \
-    mkdir -p /opt/openlist/data
-
 COPY --chmod=755 --chown=${UID}:${GID} /build/${TARGETPLATFORM}/openlist ./
-COPY --chmod=755 --chown=${UID}:${GID} entrypoint.sh /entrypoint.sh
+COPY --chown=${UID}:${GID} /build/${TARGETPLATFORM}/data/ ./data/
 
-USER ${USER}
-RUN /entrypoint.sh version
+USER ${UID}:${GID}
+RUN ["/opt/openlist/openlist", "version"]
 
-ENV UMASK=022 RUN_ARIA2=${INSTALL_ARIA2}
 VOLUME /opt/openlist/data/
 EXPOSE 5244 5245
-CMD [ "/entrypoint.sh" ]
+ENTRYPOINT ["/opt/openlist/openlist"]
+CMD ["server", "--no-prefix"]

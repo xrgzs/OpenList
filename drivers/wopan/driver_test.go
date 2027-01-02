@@ -93,10 +93,11 @@ func (m *woPanMock) transport(t *testing.T) http.RoundTripper {
 // newTestClient mirrors Wopan.Init, but injects a mock transport and a token
 // callback that does not touch the database.
 func newTestClient(d *Wopan, rt http.RoundTripper) {
-	d.client = wopan.DefaultWithRefreshToken(d.RefreshToken)
-	d.client.SetAccessToken(d.AccessToken)
-	d.client.SetHttpClient(&http.Client{Transport: rt})
+	d.setupClient("")
+	// Keep token refreshes in memory: onTokenRefreshed persists to the storage
+	// DB, which is not initialized in unit tests.
 	d.client.OnRefreshToken(d.setTokens)
+	d.client.SetHttpClient(&http.Client{Transport: rt})
 }
 
 func TestInitClientCredentials(t *testing.T) {
@@ -223,4 +224,116 @@ func TestInitClientRefreshesExpiredAccessToken(t *testing.T) {
 	if d.defaultFamilyID != "42" {
 		t.Fatalf("defaultFamilyID = %q, want 42", d.defaultFamilyID)
 	}
+}
+
+func TestResolveUploadZone(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty uses server assigned zone", raw: "", want: ""},
+		{name: "blank uses server assigned zone", raw: "   ", want: ""},
+		{name: "builtin tj", raw: "tj", want: "https://tjupload.pan.wo.cn"},
+		{name: "builtin hy", raw: "hy", want: "https://hyupload.pan.wo.cn"},
+		{name: "builtin bj", raw: "bj", want: "https://bjupload.pan.wo.cn:30443"},
+		{name: "builtin sd", raw: "sd", want: "https://sdupload.pan.wo.cn:30443"},
+		{name: "builtin sx", raw: "sx", want: "https://sxupload.pan.wo.cn:30443"},
+		{name: "builtin hn", raw: "hn", want: "https://hnupload.pan.wo.cn:30443"},
+		{name: "builtin code is case insensitive", raw: " BJ ", want: "https://bjupload.pan.wo.cn:30443"},
+		{name: "custom https url", raw: "https://upload.example.com", want: "https://upload.example.com"},
+		{name: "custom https url with port", raw: "https://upload.example.com:8443", want: "https://upload.example.com:8443"},
+		{name: "trim trailing slash from url", raw: "https://upload.example.com/", want: "https://upload.example.com"},
+		{name: "plain http rejected", raw: "http://tjupload.pan.wo.cn", wantErr: true},
+		{name: "unknown code rejected", raw: "gz", wantErr: true},
+		{name: "missing scheme rejected", raw: "tjupload.pan.wo.cn", wantErr: true},
+		{name: "missing host rejected", raw: "https://", wantErr: true},
+		{name: "garbage rejected", raw: "https://bad host", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveUploadZone(tt.raw)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("resolveUploadZone(%q) expected an error, got %q", tt.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveUploadZone(%q) returned error: %v", tt.raw, err)
+			}
+			if got != tt.want {
+				t.Fatalf("resolveUploadZone(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInitClientUploadZone(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("invalid upload zone fails before any request", func(t *testing.T) {
+		d := &Wopan{Addition: Addition{
+			AccessToken: "0123456789abcdef",
+			UploadZone:  "http://tjupload.pan.wo.cn",
+		}}
+		if err := d.Init(ctx); err == nil {
+			t.Fatal("expected Init to reject a non-https upload zone")
+		}
+		if d.client != nil {
+			t.Fatal("expected Init to fail before creating the SDK client")
+		}
+	})
+
+	t.Run("override skips server zone lookup", func(t *testing.T) {
+		mock := &woPanMock{}
+		d := &Wopan{Addition: Addition{
+			AccessToken: "0123456789abcdef",
+			UploadZone:  " bj ",
+		}}
+		zone, err := resolveUploadZone(d.UploadZone)
+		if err != nil {
+			t.Fatalf("resolveUploadZone returned error: %v", err)
+		}
+		d.setupClient(zone)
+		d.client.OnRefreshToken(d.setTokens)
+		d.client.SetHttpClient(&http.Client{Transport: mock.transport(t)})
+
+		if err := d.initClient(ctx); err != nil {
+			t.Fatalf("initClient returned error: %v (calls: %v)", err, mock.calls)
+		}
+		for _, call := range mock.calls {
+			if call == wopan.KeyGetZoneInfo {
+				t.Fatalf("GetZoneInfo must not be requested when an upload zone is configured (calls: %v)", mock.calls)
+			}
+		}
+		if d.client.ZoneURL != "https://bjupload.pan.wo.cn:30443" {
+			t.Fatalf("ZoneURL = %q, want https://bjupload.pan.wo.cn:30443", d.client.ZoneURL)
+		}
+	})
+
+	t.Run("empty upload zone still uses server zone", func(t *testing.T) {
+		mock := &woPanMock{}
+		d := &Wopan{Addition: Addition{
+			AccessToken: "0123456789abcdef",
+		}}
+		newTestClient(d, mock.transport(t))
+
+		if err := d.initClient(ctx); err != nil {
+			t.Fatalf("initClient returned error: %v (calls: %v)", err, mock.calls)
+		}
+		found := false
+		for _, call := range mock.calls {
+			if call == wopan.KeyGetZoneInfo {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected GetZoneInfo to be requested (calls: %v)", mock.calls)
+		}
+		if d.client.ZoneURL != "https://example.invalid" {
+			t.Fatalf("ZoneURL = %q, want https://example.invalid", d.client.ZoneURL)
+		}
+	})
 }
