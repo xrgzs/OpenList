@@ -19,6 +19,8 @@ var builtinUploadZones = map[string]string{
 	"hy": "https://hyupload.pan.wo.cn",
 	"bj": "https://bjupload.pan.wo.cn:30443",
 	"sd": "https://sdupload.pan.wo.cn:30443",
+	"sx": "https://sxupload.pan.wo.cn:30443",
+	"hn": "https://hnupload.pan.wo.cn:30443",
 }
 
 // resolveUploadZone turns the upload_zone option into an upload endpoint. An
@@ -37,7 +39,7 @@ func resolveUploadZone(raw string) (string, error) {
 	zone = strings.TrimSuffix(zone, "/")
 	u, err := url.Parse(zone)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return "", fmt.Errorf("upload zone must be one of tj, hy, bj, sd or a valid https:// URL, got %q", raw)
+		return "", fmt.Errorf("upload zone must be one of tj, hy, bj, sd, sx, hn or a valid https:// URL, got %q", raw)
 	}
 	return zone, nil
 }

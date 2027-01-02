@@ -239,6 +239,8 @@ func TestResolveUploadZone(t *testing.T) {
 		{name: "builtin hy", raw: "hy", want: "https://hyupload.pan.wo.cn"},
 		{name: "builtin bj", raw: "bj", want: "https://bjupload.pan.wo.cn:30443"},
 		{name: "builtin sd", raw: "sd", want: "https://sdupload.pan.wo.cn:30443"},
+		{name: "builtin sx", raw: "sx", want: "https://sxupload.pan.wo.cn:30443"},
+		{name: "builtin hn", raw: "hn", want: "https://hnupload.pan.wo.cn:30443"},
 		{name: "builtin code is case insensitive", raw: " BJ ", want: "https://bjupload.pan.wo.cn:30443"},
 		{name: "custom https url", raw: "https://upload.example.com", want: "https://upload.example.com"},
 		{name: "custom https url with port", raw: "https://upload.example.com:8443", want: "https://upload.example.com:8443"},

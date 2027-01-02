@@ -18,7 +18,7 @@ type Addition struct {
 	// UploadZone overrides the upload endpoint: empty uses the zone the server
 	// assigns to the account via GetZoneInfo (recommended), a short code picks
 	// one of the built-in endpoints listed in builtinUploadZones.
-	UploadZone string `json:"upload_zone" type:"select" options:",tj,hy,bj,sd" help:"Upload endpoint override. Leave empty to use the zone assigned to the account by the server (recommended). tj=tjupload.pan.wo.cn, hy=hyupload.pan.wo.cn, bj=bjupload.pan.wo.cn:30443, sd=bjupload.pan.wo.cn:30443. All upload traffic, including the access token, goes to the chosen host."`
+	UploadZone string `json:"upload_zone" type:"select" options:",tj,hy,bj,sd,sx,hn" help:"Upload endpoint override. Leave empty to use the zone assigned to the account by the server (recommended). tj=tjupload.pan.wo.cn, hy=hyupload.pan.wo.cn, bj=bjupload.pan.wo.cn:30443, sd=sdupload.pan.wo.cn:30443, sx=sxupload.pan.wo.cn:30443, hn=hnupload.pan.wo.cn:30443. All upload traffic, including the access token, goes to the chosen host."`
 }
 
 var config = driver.Config{

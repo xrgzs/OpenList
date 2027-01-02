@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -24,6 +27,16 @@ type Wopan struct {
 	Addition
 	client          *wopan.WoClient
 	defaultFamilyID string
+
+	// accessTokenSnapshot mirrors the SDK's current access token under a lock.
+	// upload2C bypasses the SDK, so it reads the token from here to encrypt the
+	// fileInfo and fill the form with one consistent value.
+	tokenMu             sync.RWMutex
+	accessTokenSnapshot string
+	// refreshMu serializes upload-triggered token refreshes.
+	refreshMu sync.Mutex
+	// uploadClient is the HTTP client used for upload2C requests.
+	uploadClient *http.Client
 }
 
 // onTokenRefreshed keeps the driver storage in sync with the tokens issued by
@@ -34,8 +47,17 @@ func (d *Wopan) onTokenRefreshed(accessToken, refreshToken string) {
 }
 
 func (d *Wopan) setTokens(accessToken, refreshToken string) {
+	d.tokenMu.Lock()
+	d.accessTokenSnapshot = accessToken
+	d.tokenMu.Unlock()
 	d.AccessToken = accessToken
 	d.RefreshToken = refreshToken
+}
+
+func (d *Wopan) currentAccessToken() string {
+	d.tokenMu.RLock()
+	defer d.tokenMu.RUnlock()
+	return d.accessTokenSnapshot
 }
 
 func (d *Wopan) Config() driver.Config {
@@ -63,6 +85,13 @@ func (d *Wopan) setupClient(zone string) {
 	d.client.SetAccessToken(d.AccessToken)
 	d.client.OnRefreshToken(d.onTokenRefreshed)
 	d.client.ZoneURL = zone
+
+	d.tokenMu.Lock()
+	d.accessTokenSnapshot = d.AccessToken
+	d.tokenMu.Unlock()
+	if d.uploadClient == nil {
+		d.uploadClient = newUploadHTTPClient()
+	}
 }
 
 // initClient prepares the client before any dispatcher request is served.
@@ -221,18 +250,32 @@ func (d *Wopan) Remove(ctx context.Context, obj model.Obj) error {
 }
 
 func (d *Wopan) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
-	_, err := d.client.Upload2C(d.getSpaceType(), wopan.Upload2CFile{
-		Name:        stream.GetName(),
-		Size:        stream.GetSize(),
-		Content:     driver.NewLimitedUploadStream(ctx, stream),
-		ContentType: stream.GetMimetype(),
-	}, dstDir.GetID(), d.FamilyID, wopan.Upload2COption{
-		OnProgress: func(current, total int64) {
-			up(100 * float64(current) / float64(total))
-		},
-		Ctx: ctx,
-	})
-	return err
+	size := stream.GetSize()
+	if size < 0 {
+		return fmt.Errorf("wopan: cannot upload %q with unknown size", stream.GetName())
+	}
+	fileType := "5"
+	if d.client != nil {
+		fileType = d.client.GetFileType(stream.GetName())
+	}
+	req := uploadRequest{
+		dirID:     dstDir.GetID(),
+		name:      stream.GetName(),
+		size:      size,
+		modTime:   stream.ModTime(),
+		spaceType: d.getSpaceType(),
+		familyID:  d.FamilyID,
+		fileType:  fileType,
+	}
+	first := true
+	openSrc := func() (io.Reader, error) {
+		if first {
+			first = false
+			return stream, nil
+		}
+		return rewindUploadStream(stream, size)
+	}
+	return d.uploadFile(ctx, req, openSrc, up)
 }
 
 func (d *Wopan) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
