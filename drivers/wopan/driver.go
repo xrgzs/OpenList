@@ -47,10 +47,22 @@ func (d *Wopan) GetAddition() driver.Additional {
 }
 
 func (d *Wopan) Init(ctx context.Context) error {
+	zone, err := resolveUploadZone(d.UploadZone)
+	if err != nil {
+		return err
+	}
+	d.setupClient(zone)
+	return d.initClient(ctx)
+}
+
+// setupClient builds the SDK client. A non-empty zone makes the SDK skip
+// GetZoneInfo in InitData and send every upload2C request to that endpoint
+// instead of the server-assigned one.
+func (d *Wopan) setupClient(zone string) {
 	d.client = wopan.DefaultWithRefreshToken(d.RefreshToken)
 	d.client.SetAccessToken(d.AccessToken)
 	d.client.OnRefreshToken(d.onTokenRefreshed)
-	return d.initClient(ctx)
+	d.client.ZoneURL = zone
 }
 
 // initClient prepares the client before any dispatcher request is served.
